@@ -158,6 +158,35 @@ class Settings:
     # السعر يجب أن يكون ضمن هذه النسبة من أعلى سعر في آخر 15 دقيقة (اختراق لا تراجع)
     near_high_pct: float = field(default_factory=lambda: _env_float("NEAR_HIGH_PCT", 1.0))
 
+    # === حجم الصفقة ===
+    # auto = الحجم يتبع رصيد الحساب وقوة الإشارة | fixed = المبالغ الثابتة أعلاه فقط
+    size_mode: str = field(default_factory=lambda: _env_str("SIZE_MODE", "auto").lower())
+    # أقصى خسارة في الصفقة كنسبة من رصيد الحساب (٪) — لا تقل عن RISK_PER_TRADE_USD
+    risk_pct_equity: float = field(default_factory=lambda: _env_float("RISK_PCT_EQUITY", 1.5))
+    # أقصى مبلغ للصفقة كنسبة من رصيد الحساب (٪) — لا يقل عن TRADE_BUDGET_USD
+    budget_pct_equity: float = field(default_factory=lambda: _env_float("BUDGET_PCT_EQUITY", 10.0))
+    # إشارة قوية (السيولة تضاعفت بهذا القدر أو أكثر) تأخذ حجمًا أكبر بهذا المضاعف
+    strong_signal_volume: float = field(default_factory=lambda: _env_float("STRONG_SIGNAL_VOLUME", 3.0))
+    strong_signal_mult: float = field(default_factory=lambda: _env_float("STRONG_SIGNAL_MULT", 1.5))
+
+    # === طريقة الدخول ===
+    # both = شراء مبكر مع بداية الصعود، وإن لم توجد إشارة مبكرة تُستخدم الطريقة القديمة
+    # early = الشراء المبكر فقط | breakout = الطريقة القديمة فقط (عند قمة اليوم)
+    entry_mode: str = field(default_factory=lambda: _env_str("ENTRY_MODE", "both").lower())
+    # الشراء المبكر: صعود آخر MOMENTUM_WINDOW_MIN دقائق يجب أن يكون بين هذين الحدين (٪)
+    early_min_momentum_pct: float = field(default_factory=lambda: _env_float("EARLY_MIN_MOMENTUM_PCT", 1.0))
+    early_max_momentum_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_MOMENTUM_PCT", 3.5))
+    # متوسط حجم آخر 3 شموع >= هذا المضاعف من متوسط الـ10 شموع قبلها (سيولة تتزايد)
+    early_volume_mult: float = field(default_factory=lambda: _env_float("EARLY_VOLUME_MULT", 1.5))
+    # لا شراء إذا ابتعد السعر عن متوسط السعر المرجّح بالحجم أكثر من هذه النسبة (٪)
+    early_max_above_vwap_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_ABOVE_VWAP_PCT", 3.0))
+    # لا شراء إذا صعد السهم أكثر من هذه النسبة عن قاع آخر نصف ساعة (الموجة قطعت شوطًا)
+    early_max_run_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_RUN_PCT", 6.0))
+    # لا شراء إذا كان السعر أدنى من قمة اليوم بأكثر من هذه النسبة (سهم منهار يرتد)
+    early_max_below_hod_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_BELOW_HOD_PCT", 12.0))
+    # عدد دقائق الشموع المطلوبة للتحليل المبكر
+    early_lookback_min: int = field(default_factory=lambda: _env_int("EARLY_LOOKBACK_MIN", 30))
+
     # === المحرك ===
     scan_interval_sec: int = field(default_factory=lambda: _env_int("SCAN_INTERVAL_SEC", 30))
     # التداول الممتد معطّل افتراضيًا: لا أوامر وقف لدى Alpaca وسبريد واسع = بيع مبكر
