@@ -1,217 +1,246 @@
 """
-المحرك الموحد — يحل محل screener.py و trading_bot.py و data_stream.py.
-دورة واحدة كل SCAN_INTERVAL_SEC:
-  1) تحديد مرحلة السوق من ساعة Alpaca
-  2) مطابقة المراكز + إلغاء أوامر الشراء المتأخرة
-  3) إدارة الخروج: وقف ثابت ثم وقف متحرك بعد ربح TRAIL_ACTIVATE_PCT
-  4) البحث عن فرص جديدة بطلبات مجمعة لكل الأسهم
+config.py — الإعدادات المركزية للبوت (المصدر الوحيد لكل الأرقام)
+كل القيم تُقرأ من متغيرات البيئة (Railway Variables).
+لا تكتب أي مفتاح سري داخل هذا الملف أبدًا.
 
-قواعد منع البيع المبكر:
-- فحص الخروج على متوسط السعر (mid) وليس سعر الطلب (bid) الذي يهبط لحظيًا.
-- لا خروج محلي إذا كان السبريد أوسع من MAX_SPREAD_EXIT_PCT (هبوط وهمي).
-- الوقف المتحرك لا ينزل أبدًا: بعد التفعيل أسوأ نتيجة هي التعادل.
+اسم الحقل هنا = الاسم الذي تستخدمه بقية الملفات (strategy / risk_engine /
+order_manager / engine / alerts / webhook_server / main).
 """
-import logging
-import time
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+import os
+from dataclasses import dataclass, field
+from typing import List
 
-import alerts
-import broker
-import state
-import strategy
-from config import settings
-
-log = logging.getLogger("engine")
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 
-class Engine:
-    def __init__(self, orders):
-        self.orders = orders
-        self.running = True
-        self.universe = list(settings.watchlist)
-        self._movers_at = 0.0
-        self._stops_synced = False
+# ================= قراءات آمنة من متغيرات البيئة =================
+def _env_str(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
 
-    def refresh_universe(self):
-        """القائمة الثابتة + الأكثر صعودًا/نشاطًا لحظيًا. عند فشل Alpaca تبقى القائمة الثابتة."""
-        if not settings.scan_movers:
-            self.universe = list(settings.watchlist)
-            return
-        if time.time() - self._movers_at < settings.movers_refresh_sec:
-            return
-        self._movers_at = time.time()
-        gainers, actives = broker.top_movers(settings.movers_top)
-        new = strategy.merge_universe(settings.watchlist, gainers, actives, settings)
-        added = [s for s in new if s not in settings.watchlist]
-        if added:
-            log.info("movers added: %s", ",".join(added))
-        self.universe = new
 
-    def manage_exits(self, phase: str, snaps):
-        for row in state.active():
-            if row["state"] != "OPEN":
-                continue
-            symbol = row["symbol"]
-            snap = snaps.get(symbol)
-            if not snap or not snap.latest_quote:
-                continue
-            q = snap.latest_quote
-            if phase == "EXTENDED":
-                stamp = getattr(q, "timestamp", None)
-                if not isinstance(stamp, datetime) or stamp.tzinfo is None:
-                    continue
-                age = (datetime.now(timezone.utc) - stamp).total_seconds()
-                if age < -5 or age > 60:
-                    continue  # Never trade on a previous-session quote.
-            bid = float(q.bid_price or 0)
-            ask = float(q.ask_price or 0)
-            if bid <= 0 or ask <= 0:
-                continue
-            # سبريد واسع = أسعار غير موثوقة؛ لا نبيع على هبوط وهمي
-            if strategy.spread_pct(bid, ask) > settings.max_spread_exit_pct:
-                continue
-            mid = (bid + ask) / 2
-            entry = float(row["entry_price"] or 0)
-            if entry <= 0:
-                continue
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
-            # تتبع أعلى سعر وصله السهم منذ الدخول
-            peak = max(float(row.get("peak_price") or 0), mid)
-            if peak != float(row.get("peak_price") or 0):
-                state.upsert(symbol, peak_price=peak)
 
-            # 1) الوقف الثابت الأصلي — الحماية الأولى قبل التفعيل
-            if not row.get("trailing") and mid <= float(row.get("stop") or 0):
-                change = (mid - entry) / entry * 100
-                reason = f"وقف خسارة ({change:.2f}%)"
-                log.info("exit %s: %s", symbol, reason)
-                self.orders.sell(symbol, reason, ref_price=mid, phase=phase)
-                continue
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
 
-            # 2) جني ربح جزئي: بيع نصف الكمية عند PARTIAL_TP_PCT ثم وقف متحرك للباقي
-            gain = (peak - entry) / entry * 100
-            if (not row.get("trailing") and not row.get("partial_done") and phase == "REGULAR"
-                    and strategy.partial_qty(row.get("qty") or 0, settings) > 0
-                    and gain >= settings.partial_tp_pct):
-                self.orders.activate_trailing(symbol, partial=True)
-                continue
 
-            # 3) تفعيل الوقف المتحرك عند بلوغ ربح TRAIL_ACTIVATE_PCT (الكمية لا تقبل التقسيم)
-            if not row.get("trailing"):
-                # بعد بيع جزئي بلا وقف ناجح: نضع الوقف فورًا للباقي
-                if row.get("partial_done") or strategy.trailing_stop_level(entry, peak, settings) is not None:
-                    if phase == "REGULAR":
-                        # يستبدل الـ Bracket بأمر Stop محفوظ لدى Alpaca عند التعادل
-                        self.orders.activate_trailing(symbol)
-                    else:
-                        # الممتد: لا أوامر Stop لدى Alpaca — تتبع محلي فقط
-                        state.upsert(symbol, trailing=1)
-                continue
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
 
-            # 4) الوقف المتحرك بعد التفعيل — بلا سقف للربح
-            tstop = strategy.trailing_stop_level(entry, peak, settings, active=True)
-            if tstop is None:
-                continue
-            if mid <= tstop:
-                change = (mid - entry) / entry * 100
-                reason = f"وقف متحرك ({change:+.2f}%)"
-                log.info("exit %s: %s", symbol, reason)
-                self.orders.sell(symbol, reason, ref_price=mid, phase=phase)
-            elif phase == "REGULAR":
-                # رفع أمر الوقف المحفوظ لدى Alpaca مع صعود السعر
-                self.orders.update_trailing(symbol, tstop)
 
-    @staticmethod
-    def entry_window_open(now_et=None) -> bool:
-        """الجلسة الرسمية فقط: لا شراء أول SKIP_OPEN_MIN ولا آخر NO_ENTRY_BEFORE_CLOSE_MIN دقيقة."""
-        now_et = now_et or datetime.now(ZoneInfo("America/New_York"))
-        m = now_et.hour * 60 + now_et.minute
-        start = 9 * 60 + 30 + settings.skip_open_min
-        end = 16 * 60 - settings.no_entry_before_close_min
-        return start <= m < end
+def _env_list(name: str, default: List[str]) -> List[str]:
+    raw = os.environ.get(name)
+    if not raw:
+        return list(default)
+    return [item.strip().upper() for item in raw.split(",") if item.strip()]
 
-    def scan(self, phase: str, snaps):
-        if phase == "REGULAR" and not self.entry_window_open():
-            return
-        if state.active_count() >= settings.max_open_positions:
-            return
-        candidates = [s for s in self.universe
-                      if state.state_of(s) == "NONE" and not state.in_cooldown(s)]
-        mode = settings.entry_mode
-        use_early = mode in ("early", "both")
-        use_breakout = mode != "early"  # أي قيمة غير معروفة = الطريقة القديمة
-        bars = broker.minute_bars(candidates, minutes=settings.early_lookback_min if use_early else 15)
-        now = datetime.now(timezone.utc)
-        signals = []
-        for sym in candidates:
-            b = bars.get(sym) or []
-            snap = snaps.get(sym)
-            if not b or not snap or not snap.latest_quote:
-                continue
-            q = snap.latest_quote
-            bid, ask = float(q.bid_price or 0), float(q.ask_price or 0)
-            day_high = float(snap.daily_bar.high) if getattr(snap, "daily_bar", None) else None
-            sig = None
-            if use_early:
-                # لا إشارة مبكرة على شمعة قديمة: آخر شمعة يجب أن تكون خلال 3 دقائق
-                stamp = getattr(b[-1], "timestamp", None)
-                if isinstance(stamp, datetime) and stamp.tzinfo is not None \
-                        and (now - stamp).total_seconds() <= 180:
-                    sig = strategy.evaluate_early(
-                        sym, [x.close for x in b], [x.high for x in b], [x.low for x in b],
-                        [int(x.volume) for x in b], bid, ask, settings, day_high=day_high)
-            if sig is None and use_breakout:
-                # الطريقة القديمة كما هي: آخر 15 دقيقة فقط
-                old = b if not use_early else [
-                    x for x in b if isinstance(getattr(x, "timestamp", None), datetime)
-                    and x.timestamp.tzinfo is not None
-                    and (now - x.timestamp).total_seconds() <= 17 * 60]
-                sig = strategy.evaluate(sym, [x.close for x in old], [int(x.volume) for x in old],
-                                        bid, ask, settings, day_high=day_high)
-            if sig:
-                signals.append(sig)
-        # الإشارات المبكرة أولاً (الأقوى تزايدًا في السيولة)، ثم الأقوى زخمًا
-        for sig in sorted(signals, key=lambda x: (x.strength > 0, x.strength, x.momentum_pct), reverse=True):
-            res = self.orders.buy(sig.symbol, sig.price, sig.ask, phase, strength=sig.strength)
-            log.info("signal %s %s +%.2f%% vol=%s -> %s", sig.symbol,
-                     "early" if sig.strength > 0 else "breakout", sig.momentum_pct, sig.volume_10m, res)
-            if state.active_count() >= settings.max_open_positions:
-                break
 
-    def tick(self):
-        # Before local exits or new entries; also runs when the market is closed.
-        if not self._stops_synced:
-            if not self.orders.sync_existing_stops():
-                raise RuntimeError("تعذر تحديث وقف الصفقات القديمة؛ إعادة المحاولة دون إلغاء الأوامر")
-            self._stops_synced = True
-        phase = broker.market_phase()
-        sell_phase = broker.sell_market_phase()
-        if phase == "CLOSED" and sell_phase == "CLOSED":
-            return "CLOSED"
-        self.orders.reconcile()
-        self.orders.cancel_stale_entries()
-        if phase != "CLOSED":
-            self.refresh_universe()
-        symbols = list({*self.universe, *[r["symbol"] for r in state.active()]})
-        snaps = broker.snapshots(symbols)
-        if sell_phase != "CLOSED":
-            self.manage_exits(sell_phase, snaps)
-        if phase != "CLOSED":
-            self.scan(phase, snaps)  # Original buy phase and filters, unchanged.
-        return sell_phase if phase == "CLOSED" else phase
+# ================= قائمة المراقبة الافتراضية =================
+# عدّلها من متغير WATCHLIST في Railway (مفصولة بفواصل).
+DEFAULT_WATCHLIST = [
+    "BOOM", "BRBR", "BNED", "BOF", "BLZE", "BKKT", "BIAF", "AXIL",
+    "AYTU", "AVO", "AVPT", "AMOD", "NSTR", "AIXI", "CYCU", "PMI",
+    "AMPL", "AMPX", "ABSI", "AMBO", "AEYE", "AIOT", "AENT", "ADTN",
+    "ABEO", "EEIQ", "HSCS", "CVM", "EFOI", "CSAI",
+    "LONA", "AZ", "JDZG", "RTB", "LNZA", "MTNB", "IDAI", "AIRG",
+    "BMHL", "PICS", "RGC", "HYLN", "FISN", "CJMB", "BTLN", "INTS",
+    "DFNS", "OSG", "EP", "CTNT", "DDD", "RXT", "SOC", "CUVL",
+    "SOTK", "KOPN", "SHIM", "INDP", "ATRA",
+    "ABLV", "WVVI", "SDEV", "GOW", "NNBR", "NAUT", "ICU",
+    "REBN", "NEOV", "FEAM", "SSM", "IMC", "CELU", "ONCY", "ABVC",
+    "TLSI", "AMIX", "DAIC", "VEEA", "FTFT", "SOUN", "BBAI",
+    "LUNR", "SERV", "BZFD", "QNST", "SHIP", "CWCO", "BNAI", "AISP",
+    "KULR", "GTEC", "PDSB", "GRML", "BFLY", "EAF", "IPDN", "WFCF", "MOBX",
+]
 
-    def run_forever(self):
-        alerts.system(f"بدء التشغيل ({'تجريبي' if settings.paper else 'حقيقي'}، بيانات {settings.data_feed.upper()})")
-        errors = 0
-        while self.running:
-            try:
-                phase = self.tick()
-                errors = 0
-                time.sleep(settings.scan_interval_sec if phase != "CLOSED" else 300)
-            except Exception as e:
-                errors += 1
-                log.exception("tick error: %s", e)
-                if errors in (3, 20):
-                    alerts.system(f"أخطاء متكررة في المحرك: {e}")
-                time.sleep(min(60, 5 * errors))
+
+@dataclass
+class Settings:
+    # === مفاتيح Alpaca (تُضبط في Railway فقط) ===
+    api_key: str = field(default_factory=lambda: _env_str("ALPACA_API_KEY"))
+    secret_key: str = field(default_factory=lambda: _env_str("ALPACA_SECRET_KEY"))
+
+    # === وضع التشغيل ===
+    # true = حساب تجريبي (paper) | false = حساب حقيقي
+    # ⚠️ المفاتيح يجب أن تكون من نفس البيئة
+    paper: bool = field(default_factory=lambda: _env_bool("PAPER_TRADING", True))
+
+    # مصدر البيانات: "iex" مجاني | "sip" اشتراك مدفوع
+    data_feed: str = field(default_factory=lambda: _env_str("DATA_FEED", "iex").lower())
+
+    # === قائمة المراقبة ===
+    watchlist: List[str] = field(default_factory=lambda: _env_list(
+        "WATCHLIST", DEFAULT_WATCHLIST))
+
+    # === الماسح اللحظي (Top Gainers + Most Active من Alpaca) ===
+    # true = يضيف الأسهم الأكثر صعودًا ونشاطًا لحظيًا إلى قائمة المراقبة
+    scan_movers: bool = field(default_factory=lambda: _env_bool("SCAN_MOVERS", True))
+    # عدد الأسهم المطلوبة من كل قائمة (حتى 50)
+    movers_top: int = field(default_factory=lambda: _env_int("MOVERS_TOP", 50))
+    # أقل ارتفاع يومي حتى يُضاف السهم من قائمة الأكثر صعودًا (٪)
+    min_day_change_pct: float = field(default_factory=lambda: _env_float("MIN_DAY_CHANGE_PCT", 5.0))
+    # تحديث قائمة الأكثر صعودًا كل N ثانية
+    movers_refresh_sec: int = field(default_factory=lambda: _env_int("MOVERS_REFRESH_SEC", 60))
+    # أقصى عدد أسهم تُضاف من الماسح (حماية من كثرة الطلبات)
+    movers_max_symbols: int = field(default_factory=lambda: _env_int("MOVERS_MAX_SYMBOLS", 40))
+    # السعر يجب أن يكون ضمن هذه النسبة من أعلى سعر في اليوم (High of Day)
+    near_hod_pct: float = field(default_factory=lambda: _env_float("NEAR_HOD_PCT", 1.5))
+
+    # === فلترة الأسهم (معايير الدخول) ===
+    min_price: float = field(default_factory=lambda: _env_float("MIN_PRICE", 1.50))
+    max_price: float = field(default_factory=lambda: _env_float("MAX_PRICE", 16.00))
+    # نافذة حساب الزخم بالدقائق
+    momentum_window_min: int = field(default_factory=lambda: _env_int("MOMENTUM_WINDOW_MIN", 5))
+    # أقل ارتفاع مطلوب خلال النافذة (٪)
+    min_momentum_pct: float = field(default_factory=lambda: _env_float("MIN_MOMENTUM_PCT", 3.0))
+    # حجم آخر 10 دقائق. على بيانات iex المجانية ابقِه صغيرًا (ترى 2-3٪ من السوق)
+    min_volume_10m: int = field(default_factory=lambda: _env_int("MIN_VOLUME_10M", 20000))
+    # أقصى فرق بين العرض والطلب (٪) عند الدخول
+    max_spread_pct: float = field(default_factory=lambda: _env_float("MAX_SPREAD_PCT", 0.60))
+
+    # === الحجم والمخاطرة ===
+    # ميزانية الصفقة الواحدة بالدولار
+    trade_budget_usd: float = field(default_factory=lambda: _env_float("TRADE_BUDGET_USD", 25.0))
+    # لا صفقة أقل من هذا المبلغ
+    min_budget_usd: float = field(default_factory=lambda: _env_float("MIN_BUDGET_USD", 10.0))
+    # أقصى خسارة مقبولة بالدولار في الصفقة الواحدة
+    risk_per_trade_usd: float = field(default_factory=lambda: _env_float("RISK_PER_TRADE_USD", 1.0))
+    max_open_positions: int = field(default_factory=lambda: _env_int("MAX_OPEN_POSITIONS", 2))
+    # حد الخسارة اليومية (٪) الذي يفعّل الإيقاف الطارئ
+    max_daily_loss_pct: float = field(default_factory=lambda: _env_float("MAX_DAILY_LOSS_PCT", 2.0))
+    # أقصى عدد صفقات شراء في اليوم
+    max_trades_per_day: int = field(default_factory=lambda: _env_int("MAX_TRADES_PER_DAY", 6))
+    # فترة الانتظار بعد البيع قبل إعادة شراء نفس السهم (دقائق)
+    symbol_cooldown_min: int = field(default_factory=lambda: _env_int("SYMBOL_COOLDOWN_MIN", 60))
+
+    # === الخروج ===
+    take_profit_pct: float = field(default_factory=lambda: _env_float("TAKE_PROFIT_PCT", 12.0))
+    stop_loss_pct: float = field(default_factory=lambda: _env_float("STOP_LOSS_PCT", 25.0))
+    # أوامر الشراء المعلّقة التي لم تُنفَّذ تُلغى بعد هذه المدة (ثوانٍ)
+    entry_timeout_sec: int = field(default_factory=lambda: _env_int("ENTRY_TIMEOUT_SEC", 90))
+
+    # === جني الربح الجزئي ===
+    # عند ربح هذه النسبة يُباع جزء من الكمية فورًا لتأمين مكسب نقدي
+    partial_tp_pct: float = field(default_factory=lambda: _env_float("PARTIAL_TP_PCT", 3.5))
+    # نسبة الكمية التي تُباع عند جني الربح الجزئي (٪)
+    partial_sell_pct: float = field(default_factory=lambda: _env_float("PARTIAL_SELL_PCT", 50.0))
+
+    # === الوقف المتحرك (حماية المكاسب) ===
+    # عند وصول الربح إلى هذه النسبة يُرفع الوقف إلى سعر الدخول (تعادل) ويبدأ التتبع
+    trail_activate_pct: float = field(default_factory=lambda: _env_float("TRAIL_ACTIVATE_PCT", 4.5))
+    # المسافة التي يتراجع عنها الوقف المتحرك تحت أعلى سعر وصله السهم (٪)
+    trail_back_pct: float = field(default_factory=lambda: _env_float("TRAIL_BACK_PCT", 3.0))
+    # لا يُنفَّذ أي خروج محلي إذا كان السبريد أوسع من هذه النسبة (هبوط وهمي)
+    max_spread_exit_pct: float = field(default_factory=lambda: _env_float("MAX_SPREAD_EXIT_PCT", 1.0))
+
+    # === نوافذ الدخول (بتوقيت نيويورك) ===
+    # لا شراء في أول N دقيقة بعد الافتتاح (فوضى الافتتاح)
+    skip_open_min: int = field(default_factory=lambda: _env_int("SKIP_OPEN_MIN", 15))
+    # لا شراء في آخر N دقيقة قبل الإغلاق (تجنب الاحتفاظ طوال الليل)
+    no_entry_before_close_min: int = field(default_factory=lambda: _env_int("NO_ENTRY_BEFORE_CLOSE_MIN", 30))
+    # طفرة السيولة: حجم آخر شمعة >= هذا المضاعف من متوسط الشموع السابقة
+    volume_surge_mult: float = field(default_factory=lambda: _env_float("VOLUME_SURGE_MULT", 2.0))
+    # السعر يجب أن يكون ضمن هذه النسبة من أعلى سعر في آخر 15 دقيقة (اختراق لا تراجع)
+    near_high_pct: float = field(default_factory=lambda: _env_float("NEAR_HIGH_PCT", 1.0))
+
+    # === حجم الصفقة ===
+    # auto = الحجم يتبع رصيد الحساب وقوة الإشارة | fixed = المبالغ الثابتة أعلاه فقط
+    size_mode: str = field(default_factory=lambda: _env_str("SIZE_MODE", "auto").lower())
+    # أقصى خسارة في الصفقة كنسبة من رصيد الحساب (٪) — لا تقل عن RISK_PER_TRADE_USD
+    risk_pct_equity: float = field(default_factory=lambda: _env_float("RISK_PCT_EQUITY", 1.5))
+    # أقصى مبلغ للصفقة كنسبة من رصيد الحساب (٪) — لا يقل عن TRADE_BUDGET_USD
+    budget_pct_equity: float = field(default_factory=lambda: _env_float("BUDGET_PCT_EQUITY", 10.0))
+    # إشارة قوية (السيولة تضاعفت بهذا القدر أو أكثر) تأخذ حجمًا أكبر بهذا المضاعف
+    strong_signal_volume: float = field(default_factory=lambda: _env_float("STRONG_SIGNAL_VOLUME", 3.0))
+    strong_signal_mult: float = field(default_factory=lambda: _env_float("STRONG_SIGNAL_MULT", 1.5))
+
+    # === طريقة الدخول ===
+    # both = شراء مبكر مع بداية الصعود، وإن لم توجد إشارة مبكرة تُستخدم الطريقة القديمة
+    # early = الشراء المبكر فقط | breakout = الطريقة القديمة فقط (عند قمة اليوم)
+    entry_mode: str = field(default_factory=lambda: _env_str("ENTRY_MODE", "both").lower())
+    # الشراء المبكر: صعود آخر MOMENTUM_WINDOW_MIN دقائق يجب أن يكون بين هذين الحدين (٪)
+    early_min_momentum_pct: float = field(default_factory=lambda: _env_float("EARLY_MIN_MOMENTUM_PCT", 1.0))
+    early_max_momentum_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_MOMENTUM_PCT", 3.5))
+    # متوسط حجم آخر 3 شموع >= هذا المضاعف من متوسط الـ10 شموع قبلها (سيولة تتزايد)
+    early_volume_mult: float = field(default_factory=lambda: _env_float("EARLY_VOLUME_MULT", 1.5))
+    # لا شراء إذا ابتعد السعر عن متوسط السعر المرجّح بالحجم أكثر من هذه النسبة (٪)
+    early_max_above_vwap_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_ABOVE_VWAP_PCT", 3.0))
+    # لا شراء إذا صعد السهم أكثر من هذه النسبة عن قاع آخر نصف ساعة (الموجة قطعت شوطًا)
+    early_max_run_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_RUN_PCT", 6.0))
+    # لا شراء إذا كان السعر أدنى من قمة اليوم بأكثر من هذه النسبة (سهم منهار يرتد)
+    early_max_below_hod_pct: float = field(default_factory=lambda: _env_float("EARLY_MAX_BELOW_HOD_PCT", 12.0))
+    # عدد دقائق الشموع المطلوبة للتحليل المبكر
+    early_lookback_min: int = field(default_factory=lambda: _env_int("EARLY_LOOKBACK_MIN", 30))
+
+    # === المحرك ===
+    scan_interval_sec: int = field(default_factory=lambda: _env_int("SCAN_INTERVAL_SEC", 30))
+    # التداول الممتد معطّل افتراضيًا: لا أوامر وقف لدى Alpaca وسبريد واسع = بيع مبكر
+    trade_extended_hours: bool = field(default_factory=lambda: _env_bool("TRADE_EXTENDED_HOURS", False))
+
+    # === قاعدة البيانات ===
+    # على Railway ضع: /data/bot_state.db (بعد إضافة Volume)
+    db_path: str = field(default_factory=lambda: _env_str("DB_PATH", "bot_state.db"))
+
+    # === تليجرام ===
+    telegram_token: str = field(default_factory=lambda: _env_str("TELEGRAM_BOT_TOKEN"))
+    telegram_chat_id: str = field(default_factory=lambda: _env_str("TELEGRAM_CHAT_ID"))
+
+    # === Webhook (TradingView) ===
+    # لا قيمة افتراضية: بدونها يرفض البوت كل الأوامر
+    webhook_passphrase: str = field(default_factory=lambda: _env_str("WEBHOOK_PASSPHRASE"))
+    # Railway يحدّد PORT تلقائيًا
+    port: int = field(default_factory=lambda: _env_int("PORT", 8080))
+
+    def get_base_url(self) -> str:
+        """رابط Alpaca حسب وضع التشغيل."""
+        if self.paper:
+            return "https://paper-api.alpaca.markets"
+        return "https://api.alpaca.markets"
+
+
+def validate_settings(s: "Settings" = None) -> List[str]:
+    """يفحص الإعدادات ويرجع قائمة الأخطاء (فارغة = كل شيء سليم)."""
+    s = s or settings
+    errors: List[str] = []
+    if not s.api_key:
+        errors.append("ALPACA_API_KEY غير موجود في متغيرات البيئة")
+    if not s.secret_key:
+        errors.append("ALPACA_SECRET_KEY غير موجود في متغيرات البيئة")
+    if not s.webhook_passphrase:
+        errors.append("WEBHOOK_PASSPHRASE غير موجود — خادم Webhook سيكون معطّلاً")
+    if s.data_feed not in ("iex", "sip"):
+        errors.append(f"DATA_FEED يجب أن يكون iex أو sip (الحالي: {s.data_feed})")
+    if s.min_price >= s.max_price:
+        errors.append("MIN_PRICE يجب أن يكون أقل من MAX_PRICE")
+    if s.stop_loss_pct <= 0 or s.take_profit_pct <= 0:
+        errors.append("نسب وقف الخسارة وجني الربح يجب أن تكون أكبر من صفر")
+    if s.max_spread_pct <= 0:
+        errors.append("MAX_SPREAD_PCT يجب أن يكون أكبر من صفر")
+    if s.trail_activate_pct <= 0 or s.trail_back_pct <= 0:
+        errors.append("نسب الوقف المتحرك يجب أن تكون أكبر من صفر")
+    if s.trail_back_pct >= s.trail_activate_pct:
+        errors.append("TRAIL_BACK_PCT يجب أن يكون أصغر من TRAIL_ACTIVATE_PCT")
+    if not s.watchlist:
+        errors.append("قائمة المراقبة WATCHLIST فارغة")
+    if s.max_open_positions < 1:
+        errors.append("MAX_OPEN_POSITIONS يجب أن يكون 1 أو أكثر")
+    return errors
+
+
+# نسخة واحدة تُستخدم في كل الملفات
+settings = Settings()
