@@ -97,9 +97,10 @@ class OrderTests(unittest.TestCase):
 
 class BuyAndFlowTests(unittest.TestCase):
     def test_buy_method_is_unchanged(self):
+        # v11: only the share-count lines changed (size by account balance and signal strength).
         tree = ast.parse((ROOT / 'order_manager.py').read_text())
         node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'buy')
-        self.assertEqual(hashlib.sha256(ast.dump(node).encode()).hexdigest(), '29fe6cbeebcf3088a5a3fe949bcb69544b8777b3f8c269788df604ec79b7a47f')
+        self.assertEqual(hashlib.sha256(ast.dump(node).encode()).hexdigest(), '089efdead315d62d2d24719ef6fbc2c09b0a343efc5827feb7428489f4c05472')
     def test_original_buy_clock_unchanged(self):
         tree = ast.parse((ROOT / 'broker.py').read_text())
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'market_phase')
