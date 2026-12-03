@@ -1,5 +1,5 @@
 """Pure signal calculations; shared exit levels for sizing and local exits."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 from math import isfinite
 from typing import Optional, Sequence
@@ -20,6 +20,7 @@ class Signal:
     volume_10m: int
     bid: float
     ask: float
+    strength: float = 0.0
 
 
 def spread_pct(bid: float, ask: float) -> float:
@@ -63,6 +64,70 @@ def evaluate(symbol: str, closes: Sequence[float], volumes: Sequence[int],
     if spread_pct(bid, ask) > s.max_spread_pct:
         return None
     return Signal(symbol, price, round(momentum, 2), vol10, bid, ask)
+
+
+def evaluate_early(symbol: str, closes: Sequence[float], highs: Sequence[float],
+                   lows: Sequence[float], volumes: Sequence[int],
+                   bid: float, ask: float, s: Settings,
+                   day_high: Optional[float] = None) -> Optional[Signal]:
+    """شراء مبكر: يلتقط بداية الصعود قبل أن يصل السهم إلى القمة.
+
+    شموع الدقيقة من الأقدم للأحدث. هذه إشارة احتمال وليست ضمانًا للصعود.
+    """
+    n = len(closes)
+    w = s.momentum_window_min
+    if w < 1 or n < max(w + 1, 15) or not (len(highs) == len(lows) == len(volumes) == n):
+        return None
+    try:
+        closes = [float(x) for x in closes]
+        highs = [float(x) for x in highs]
+        lows = [float(x) for x in lows]
+        volumes = [float(v) for v in volumes]
+    except (TypeError, ValueError):
+        return None
+    if any(not isfinite(x) or x <= 0 for x in closes + highs + lows):
+        return None
+    if any(not isfinite(v) or v < 0 for v in volumes):
+        return None
+    price = closes[-1]
+    if not (s.min_price <= price <= s.max_price):
+        return None
+    # 1) صعود بدأ للتو: ليس ضعيفًا وليس قفزة انتهت
+    momentum = (price - closes[-1 - w]) / closes[-1 - w] * 100
+    if not (s.early_min_momentum_pct <= momentum <= s.early_max_momentum_pct):
+        return None
+    # 2) سيولة كافية وتتزايد
+    vol10 = int(sum(volumes[-10:]))
+    if vol10 < s.min_volume_10m:
+        return None
+    base = volumes[-13:-3]
+    avg_base = sum(base) / len(base) if base else 0
+    if avg_base <= 0:
+        return None
+    ratio = (sum(volumes[-3:]) / 3) / avg_base
+    if ratio < s.early_volume_mult:
+        return None
+    # 3) قيعان صاعدة: المشترون يرفعون السعر شمعة بعد شمعة
+    if not (lows[-1] >= lows[-2] >= lows[-3]) or closes[-1] <= closes[-3]:
+        return None
+    # 4) فوق متوسط السعر المرجّح بالحجم لكن غير بعيد عنه
+    total_vol = sum(volumes)
+    if total_vol <= 0:
+        return None
+    vwap = sum((h + l + c) / 3 * v for h, l, c, v in zip(highs, lows, closes, volumes)) / total_vol
+    if price <= vwap or price > vwap * (1 + s.early_max_above_vwap_pct / 100):
+        return None
+    # 5) الموجة لم تقطع شوطًا طويلًا بعد
+    base_low = min(lows)
+    if (price - base_low) / base_low * 100 > s.early_max_run_pct:
+        return None
+    # 6) ليس سهمًا منهارًا من قمة اليوم
+    if day_high is not None and isfinite(float(day_high)) and day_high > 0:
+        if price < float(day_high) * (1 - s.early_max_below_hod_pct / 100):
+            return None
+    if spread_pct(bid, ask) > s.max_spread_pct:
+        return None
+    return Signal(symbol, price, round(momentum, 2), vol10, bid, ask, round(ratio, 2))
 
 
 def exit_levels(entry: float, s: Settings):
@@ -111,6 +176,31 @@ def position_qty(price: float, buying_power: float, s: Settings) -> int:
     return max(0, min(by_budget, by_risk))
 
 
+def sized_settings(equity: float, strength: float, s: Settings) -> Settings:
+    """حجم الصفقة حسب رصيد الحساب وقوة الإشارة. لا ينزل أبدًا عن المبالغ الثابتة.
+
+    يعيد نسخة من الإعدادات بحد خسارة وميزانية محسوبين لهذه الصفقة فقط.
+    أي قيمة غير سليمة = المبالغ الثابتة كما هي.
+    """
+    if getattr(s, "size_mode", "fixed") != "auto":
+        return s
+    try:
+        equity = float(equity); strength = float(strength or 0)
+    except (TypeError, ValueError):
+        return s
+    vals = (equity, strength, s.risk_pct_equity, s.budget_pct_equity,
+            s.strong_signal_mult, s.strong_signal_volume)
+    if any(not isfinite(float(v)) for v in vals) or equity <= 0:
+        return s
+    if not (0 < s.risk_pct_equity <= 5) or not (0 < s.budget_pct_equity <= 50):
+        return s
+    risk = max(s.risk_per_trade_usd, equity * s.risk_pct_equity / 100)
+    budget = max(s.trade_budget_usd, equity * s.budget_pct_equity / 100)
+    if s.strong_signal_volume > 0 and strength >= s.strong_signal_volume:
+        risk *= min(2.0, max(1.0, s.strong_signal_mult))
+    return replace(s, risk_per_trade_usd=risk, trade_budget_usd=budget)
+
+
 def partial_qty(qty: float, s: Settings) -> int:
     """عدد الأسهم التي تُباع عند جني الربح الجزئي. 0 = الكمية لا تقبل التقسيم."""
     try:
@@ -126,7 +216,8 @@ def merge_universe(watchlist, gainers, actives, s: Settings):
     """يدمج القائمة الثابتة مع الأكثر صعودًا والأكثر نشاطًا.
 
     gainers: [(symbol, percent_change, price)] | actives: [symbol]
-    الأكثر نشاطًا يُضاف فقط إذا كان أيضًا صاعدًا في قائمة الأكثر صعودًا أو ضمن القائمة الثابتة.
+    الطريقة القديمة: الأكثر نشاطًا يُضاف فقط إذا كان أيضًا في قائمة الأكثر صعودًا.
+    الشراء المبكر: يُضاف الأكثر نشاطًا أيضًا (نصف المقاعد) ليُلتقط قبل أن يصعد كثيرًا.
     """
     out = [x.upper() for x in watchlist]
     seen = set(out)
@@ -140,12 +231,21 @@ def merge_universe(watchlist, gainers, actives, s: Settings):
         if px is None or not (s.min_price <= px <= s.max_price):
             continue
         picked.append(sym); seen.add(sym)
+    n_gain = len(picked)
+    early = getattr(s, "entry_mode", "breakout") in ("early", "both")
     gain_set = {g[0].upper() for g in gainers if g[1] is not None and g[1] >= s.min_day_change_pct}
     for sym in actives:
         sym = (sym or "").upper()
-        if sym in gain_set and sym not in seen and sym.isalpha():
+        # الشراء المبكر: الأكثر نشاطًا يدخل المراقبة قبل أن يظهر في قائمة الأكثر صعودًا
+        if (early or sym in gain_set) and sym not in seen and sym.isalpha():
             picked.append(sym); seen.add(sym)
-    return out + picked[: max(0, s.movers_max_symbols)]
+    cap = max(0, s.movers_max_symbols)
+    if early:
+        # نصف المقاعد للأكثر نشاطًا حتى لا تملأها الأسهم التي صعدت كثيرًا
+        g, a = picked[:n_gain], picked[n_gain:]
+        keep_a = min(len(a), cap // 2)
+        return out + (g[: cap - keep_a] + a[:keep_a])[:cap]
+    return out + picked[:cap]
 
 
 def trailing_stop_level(entry: float, peak: float, s: Settings,
