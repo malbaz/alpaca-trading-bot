@@ -38,7 +38,8 @@ class OrderManager:
         self.risk = risk
 
     # ---------- الدخول ----------
-    def buy(self, symbol: str, price: float, ask: float, phase: str, source: str = "scanner") -> Dict[str, Any]:
+    def buy(self, symbol: str, price: float, ask: float, phase: str, source: str = "scanner",
+            strength: float = 0.0) -> Dict[str, Any]:
         symbol = symbol.upper()
         ok, reason = self.risk.allow_entry()
         if not ok:
@@ -51,10 +52,13 @@ class OrderManager:
             return {"status": "rejected", "reason": "السهم محجوز/فترة تهدئة/بلغنا حد المراكز"}
 
         try:
-            bp = float(self.risk.account(max_age=5).buying_power)
+            acct = self.risk.account(max_age=5)
+            bp = float(acct.buying_power)
+            # حجم الصفقة حسب رصيد الحساب وقوة الإشارة (لا يغيّر الوقف ولا الهدف)
+            sizing = strategy.sized_settings(float(getattr(acct, "equity", 0) or 0), strength, settings)
             # حد أعلى للسعر: أفضل عرض بيع + هامش بسيط، وليس سعر آخر صفقة
             limit = round(max(ask, price) * 1.003, 2)
-            qty = strategy.position_qty(limit, bp, settings)
+            qty = strategy.position_qty(limit, bp, sizing)
             if qty <= 0:
                 state.clear(symbol)
                 return {"status": "rejected", "reason": f"الميزانية/المخاطرة لا تسمح (القوة الشرائية ${bp:.2f})"}
