@@ -187,6 +187,20 @@ class Settings:
     # عدد دقائق الشموع المطلوبة للتحليل المبكر
     early_lookback_min: int = field(default_factory=lambda: _env_int("EARLY_LOOKBACK_MIN", 30))
 
+    # === تفادي الإشارات الكاذبة ===
+    # on = ثلاثة فحوص إضافية قبل أي شراء | off = الشراء كما كان قبل هذا التحديث
+    signal_guard: str = field(default_factory=lambda: _env_str("SIGNAL_GUARD", "on").lower())
+    # 1) حالة السوق: لا شراء إذا كان مؤشر السوق أدنى من متوسط سعره اليومي بأكثر من هذه النسبة (٪)
+    #    اترك MARKET_SYMBOL فارغًا لإلغاء هذا الفحص وحده
+    market_symbol: str = field(default_factory=lambda: _env_str("MARKET_SYMBOL", "SPY").upper())
+    market_min_vs_vwap_pct: float = field(default_factory=lambda: _env_float("MARKET_MIN_VS_VWAP_PCT", -0.1))
+    # 2) سهم قادر على الحركة: الفرق بين أعلى وأدنى سعر اليوم >= هذه النسبة من السعر (0 = إلغاء الفحص)
+    min_day_range_pct: float = field(default_factory=lambda: _env_float("MIN_DAY_RANGE_PCT", 5.0))
+    # 3) تأكيد الإشارة: ننتظر هذه الثواني ثم نشتري فقط إذا لم ينزل السعر عن سعر الإشارة (0 = إلغاء الفحص)
+    confirm_min_sec: int = field(default_factory=lambda: _env_int("CONFIRM_MIN_SEC", 55))
+    # إشارة لم تتأكد خلال هذه المدة تُهمل
+    confirm_max_sec: int = field(default_factory=lambda: _env_int("CONFIRM_MAX_SEC", 180))
+
     # === المحرك ===
     scan_interval_sec: int = field(default_factory=lambda: _env_int("SCAN_INTERVAL_SEC", 30))
     # التداول الممتد معطّل افتراضيًا: لا أوامر وقف لدى Alpaca وسبريد واسع = بيع مبكر
