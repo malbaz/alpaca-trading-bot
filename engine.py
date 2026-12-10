@@ -13,6 +13,7 @@
 """
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -32,6 +33,8 @@ class Engine:
         self.universe = list(settings.watchlist)
         self._movers_at = 0.0
         self._stops_synced = False
+        # إشارات تنتظر التأكيد: {symbol: (وقت الإشارة, الإشارة)} — في الذاكرة فقط
+        self._pending = {}
 
     def refresh_universe(self):
         """القائمة الثابتة + الأكثر صعودًا/نشاطًا لحظيًا. عند فشل Alpaca تبقى القائمة الثابتة."""
@@ -131,31 +134,98 @@ class Engine:
         end = 16 * 60 - settings.no_entry_before_close_min
         return start <= m < end
 
+    @staticmethod
+    def market_ok(snaps) -> bool:
+        """حالة السوق من مؤشر MARKET_SYMBOL. بيانات ناقصة = لا نمنع الشراء."""
+        snap = snaps.get(settings.market_symbol) if settings.market_symbol else None
+        day = getattr(snap, "daily_bar", None)
+        trade = getattr(snap, "latest_trade", None)
+        price = getattr(trade, "price", None) or getattr(day, "close", None)
+        return strategy.market_ok(price, getattr(day, "vwap", None), settings)
+
     def scan(self, phase: str, snaps):
         if phase == "REGULAR" and not self.entry_window_open():
             return
         if state.active_count() >= settings.max_open_positions:
             return
+        guard = strategy.guard_on(settings)
+        weak = guard and not self.market_ok(snaps)
+        if weak != getattr(self, "_market_weak", False):
+            self._market_weak = weak
+            log.info("guard: market %s", "weak -> no new buys" if weak else "ok -> buys allowed")
+        if weak:
+            # سوق ضعيف: لا شراء جديد، والإشارات المنتظرة تُهمل
+            if self._pending:
+                log.info("guard: market weak, dropped pending %s", ",".join(self._pending))
+                self._pending = {}
+            return
         candidates = [s for s in self.universe
-                      if state.state_of(s) == "NONE" and not state.in_cooldown(s)]
-        bars = broker.minute_bars(candidates, minutes=15)
+                      if state.state_of(s) == "NONE" and not state.in_cooldown(s)
+                      and s != (settings.market_symbol if guard else None)]
+        mode = settings.entry_mode
+        use_early = mode in ("early", "both")
+        use_breakout = mode != "early"  # أي قيمة غير معروفة = الطريقة القديمة
+        bars = broker.minute_bars(candidates, minutes=settings.early_lookback_min if use_early else 15)
+        now = datetime.now(timezone.utc)
         signals = []
+        if guard:
+            # تنظيف: إشارات قديمة أو أسهم خرجت من المراقبة
+            self._pending = {k: v for k, v in self._pending.items() if k in candidates
+                             and (now - v[0]).total_seconds() <= max(settings.confirm_min_sec, settings.confirm_max_sec)}
         for sym in candidates:
             b = bars.get(sym) or []
             snap = snaps.get(sym)
             if not b or not snap or not snap.latest_quote:
                 continue
             q = snap.latest_quote
+            bid, ask = float(q.bid_price or 0), float(q.ask_price or 0)
             day_high = float(snap.daily_bar.high) if getattr(snap, "daily_bar", None) else None
-            sig = strategy.evaluate(sym, [x.close for x in b], [int(x.volume) for x in b],
-                                    float(q.bid_price or 0), float(q.ask_price or 0), settings,
-                                    day_high=day_high)
+            sig = None
+            if guard and sym in self._pending:
+                # إشارة سابقة تنتظر التأكيد: لا نشتري إلا إذا صمد السعر
+                first_at, first = self._pending[sym]
+                mid = (bid + ask) / 2 if strategy.spread_pct(bid, ask) <= settings.max_spread_pct else None
+                verdict = strategy.confirm_signal(first.price, (now - first_at).total_seconds(), mid, settings)
+                if verdict == "wait":
+                    continue
+                del self._pending[sym]
+                if verdict == "buy":
+                    signals.append(replace(first, price=mid, bid=bid, ask=ask))
+                else:
+                    log.info("guard: %s not confirmed (signal %.4f, now %s) -> skipped", sym, first.price, mid)
+                continue
+            if use_early:
+                # لا إشارة مبكرة على شمعة قديمة: آخر شمعة يجب أن تكون خلال 3 دقائق
+                stamp = getattr(b[-1], "timestamp", None)
+                if isinstance(stamp, datetime) and stamp.tzinfo is not None \
+                        and (now - stamp).total_seconds() <= 180:
+                    sig = strategy.evaluate_early(
+                        sym, [x.close for x in b], [x.high for x in b], [x.low for x in b],
+                        [int(x.volume) for x in b], bid, ask, settings, day_high=day_high)
+            if sig is None and use_breakout:
+                # الطريقة القديمة كما هي: آخر 15 دقيقة فقط
+                old = b if not use_early else [
+                    x for x in b if isinstance(getattr(x, "timestamp", None), datetime)
+                    and x.timestamp.tzinfo is not None
+                    and (now - x.timestamp).total_seconds() <= 17 * 60]
+                sig = strategy.evaluate(sym, [x.close for x in old], [int(x.volume) for x in old],
+                                        bid, ask, settings, day_high=day_high)
+            if sig and guard:
+                low = getattr(getattr(snap, "daily_bar", None), "low", None)
+                if not strategy.day_range_ok(sig.price, day_high, low, settings):
+                    log.info("guard: %s day range too small -> skipped", sym)
+                    continue
+                if settings.confirm_min_sec > 0:
+                    self._pending[sym] = (now, sig)
+                    log.info("guard: %s signal at %.4f, waiting for confirmation", sym, sig.price)
+                    continue
             if sig:
                 signals.append(sig)
-        # الأقوى زخماً أولاً
-        for sig in sorted(signals, key=lambda x: x.momentum_pct, reverse=True):
-            res = self.orders.buy(sig.symbol, sig.price, sig.ask, phase)
-            log.info("signal %s +%.2f%% vol=%s -> %s", sig.symbol, sig.momentum_pct, sig.volume_10m, res)
+        # الإشارات المبكرة أولاً (الأقوى تزايدًا في السيولة)، ثم الأقوى زخمًا
+        for sig in sorted(signals, key=lambda x: (x.strength > 0, x.strength, x.momentum_pct), reverse=True):
+            res = self.orders.buy(sig.symbol, sig.price, sig.ask, phase, strength=sig.strength)
+            log.info("signal %s %s +%.2f%% vol=%s -> %s", sig.symbol,
+                     "early" if sig.strength > 0 else "breakout", sig.momentum_pct, sig.volume_10m, res)
             if state.active_count() >= settings.max_open_positions:
                 break
 
@@ -174,6 +244,9 @@ class Engine:
         if phase != "CLOSED":
             self.refresh_universe()
         symbols = list({*self.universe, *[r["symbol"] for r in state.active()]})
+        market = getattr(settings, "market_symbol", "")
+        if getattr(settings, "signal_guard", "off") == "on" and market and market not in symbols:
+            symbols.append(market)  # مؤشر السوق للفحص فقط، لا يُشترى
         snaps = broker.snapshots(symbols)
         if sell_phase != "CLOSED":
             self.manage_exits(sell_phase, snaps)
