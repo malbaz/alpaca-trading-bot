@@ -130,6 +130,57 @@ def evaluate_early(symbol: str, closes: Sequence[float], highs: Sequence[float],
     return Signal(symbol, price, round(momentum, 2), vol10, bid, ask, round(ratio, 2))
 
 
+# ---------- تفادي الإشارات الكاذبة (فحوص إضافية قبل الشراء فقط) ----------
+def guard_on(s: Settings) -> bool:
+    """أي قيمة غير on = الشراء كما كان قبل هذه الفحوص."""
+    return getattr(s, "signal_guard", "off") == "on"
+
+
+def _num(x) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if isfinite(v) and v > 0 else None
+
+
+def market_ok(price, vwap, s: Settings) -> bool:
+    """السوق العام: لا شراء والمؤشر أدنى من متوسط سعره اليومي. بيانات ناقصة = لا نمنع."""
+    p, v = _num(price), _num(vwap)
+    if not getattr(s, "market_symbol", "") or p is None or v is None:
+        return True
+    return (p / v - 1) * 100 >= s.market_min_vs_vwap_pct
+
+
+def day_range_ok(price, day_high, day_low, s: Settings) -> bool:
+    """سهم لم يتحرك اليوم بما يكفي يندر أن يبلغ هدف الربح. بيانات ناقصة = لا نمنع."""
+    need = getattr(s, "min_day_range_pct", 0)
+    p, h, l = _num(price), _num(day_high), _num(day_low)
+    if need <= 0 or p is None or h is None or l is None or h < l:
+        return True
+    return (h - l) / p * 100 >= need
+
+
+def confirm_signal(first_price, age_sec, now_price, s: Settings) -> str:
+    """تأكيد الإشارة: buy = اشترِ الآن | wait = انتظر | drop = إشارة كاذبة تُهمل.
+
+    بعد CONFIRM_MIN_SEC من ظهور الإشارة يجب ألا يكون السعر أدنى من سعر الإشارة.
+    """
+    need = getattr(s, "confirm_min_sec", 0)
+    if need <= 0:
+        return "buy"
+    f, n = _num(first_price), _num(now_price)
+    try:
+        age = float(age_sec)
+    except (TypeError, ValueError):
+        return "drop"
+    if f is None or not isfinite(age) or age < 0 or age > max(need, s.confirm_max_sec):
+        return "drop"
+    if age < need or n is None:
+        return "wait"
+    return "buy" if n >= f else "drop"
+
+
 def exit_levels(entry: float, s: Settings):
     """Return (target, stop). Round outward to preserve >=25% stop and >=2R.
 
