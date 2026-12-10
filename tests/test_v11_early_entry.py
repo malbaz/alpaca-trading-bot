@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("ALPACA_API_KEY", "test")
 os.environ.setdefault("ALPACA_SECRET_KEY", "test")
 os.environ.pop("ENTRY_MODE", None)
+os.environ["SIGNAL_GUARD"] = "off"  # قواعد v11 تُختبر بدون فحوص v12
 
 from config import Settings  # noqa: E402
 import strategy  # noqa: E402
